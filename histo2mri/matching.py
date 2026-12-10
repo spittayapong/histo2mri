@@ -448,7 +448,9 @@ def run_patch_matching_hog_mind_fusion_gpu(
         # Rerank with pairwise-intersection-masked HOG + MIND + NGF
         for r in range(Hb):
             i = hs + r
-            sel = run_idx[r]
+            # Keep only candidates that passed the mask-overlap check. Rejected ones carry -inf,
+            # and torch.topk breaks ties among them differently on CPU and GPU.
+            sel = run_idx[r][torch.isfinite(run_vals[r])]
             sel = sel[sel >= 0]
             if sel.numel() == 0:
                 continue
@@ -1124,7 +1126,9 @@ def run_patch_matching_hog_mind_fusion_gpu_cached(
 
         for r in range(Hb):
             i = hs + r
-            sel = run_idx[r]
+            # Keep only candidates that passed the mask-overlap check. Rejected ones carry -inf,
+            # and torch.topk breaks ties among them differently on CPU and GPU.
+            sel = run_idx[r][torch.isfinite(run_vals[r])]
             sel = sel[sel >= 0]
             if sel.numel() == 0:
                 continue
