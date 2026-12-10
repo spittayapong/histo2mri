@@ -477,6 +477,11 @@ def resample_histology_on_surface(
     return hist_out
 
 
+# Lowest MAD rejection threshold, in MRI voxels. The TPS fits nearly interpolate the matches,
+# so residuals are tiny and the plain MAD threshold would reject matches on rounding noise.
+MAD_FLOOR_VOX = 0.5
+
+
 @torch.no_grad()
 def fit_tps_robust(
     matches_filtered,
@@ -516,18 +521,19 @@ def fit_tps_robust(
       residual sum (``score_type="truncated"``). Stops early when a new best hypothesis has
       more than 90% inliers. Falls back to all matches if no hypothesis is valid.
     * ``"mad"``: fit on all matches, then up to ``mad_iterations`` times keep matches with
-      residual <= median + mad_thresh * 1.4826 * MAD and refit; stops when the set does
-      not change or would have fewer than 3 matches.
+      residual <= max(median + mad_thresh * 1.4826 * MAD, ``MAD_FLOOR_VOX``) and refit;
+      stops when the set does not change or would have fewer than 3 matches.
     * ``"all"``: keep every match.
 
-    The final surface is refitted on the inliers with smoothing ``lam_final``.
+    The final surface is refitted on the inliers with smoothing ``lam_final``. All fits run
+    on the CPU in float64, whatever ``device`` is, so the result does not depend on the device.
 
     Args:
         matches_filtered: list of match dicts. Histology points must be in the frame G
             was fitted in (the common canvas in the pipeline).
         G: global plane dict; needs ``t_xy`` and one of ``A2_invT``, ``A2`` or (``s``,
             ``R2``).
-        device: torch device.
+        device: torch device of the returned tensors.
         hist_key: match key of the histology point, (y, x).
         mri_key: match key of the MRI point, (z, y, x); (-1, -1, -1) entries are skipped.
         method: ``"ransac"``, ``"mad"`` or ``"all"``.
@@ -546,9 +552,9 @@ def fit_tps_robust(
 
     Returns:
         Tuple (tps_final, uv_in, xyz_in, inlier_mask, residuals, best_score):
-            tps_final: ``ThinPlateSplineSurface3D`` fitted on the inliers.
-            uv_in: (K, 2) inlier (u, v) tensor.
-            xyz_in: (K, 3) inlier MRI (x, y, z) tensor.
+            tps_final: ``ThinPlateSplineSurface3D`` fitted on the inliers (CPU, float64).
+            uv_in: (K, 2) inlier (u, v) tensor, float32 on ``device``.
+            xyz_in: (K, 3) inlier MRI (x, y, z) tensor, float32 on ``device``.
             inlier_mask: (N,) bool tensor over the valid matches, in input order (aligned
                 with the input list only if every match is valid).
             residuals: (N,) 3D residuals of tps_final at all valid matches, in voxels.
@@ -561,7 +567,9 @@ def fit_tps_robust(
         KeyError: if G lacks the in-plane transform keys.
     """
     logger.debug(f'-------- Estimate Initial Curved Sheet (method={method}) --------')
-    device = torch.device(device)
+    out_device = torch.device(device)
+    # The fits run on the CPU in float64, so the selected matches do not depend on the device.
+    device = torch.device("cpu")
 
     # Control points: histology (x, y) mapped to (u, v) through G, and MRI (x, y, z).
     pts_hist_xy, pts_xyz = [], []  # hist (x,y), MRI (x,y,z)
@@ -578,19 +586,19 @@ def fit_tps_robust(
     if len(pts_hist_xy) < 3:
         raise ValueError(f"Not enough valid matches to fit TPS: N={len(pts_hist_xy)}")
 
-    U = torch.as_tensor(np.asarray(pts_hist_xy, dtype=np.float32), device=device)   # (N,2)
-    xyz_ctrl = torch.as_tensor(np.asarray(pts_xyz, dtype=np.float32), device=device) # (N,3)
+    U = torch.as_tensor(np.asarray(pts_hist_xy, dtype=np.float64), device=device)   # (N,2)
+    xyz_ctrl = torch.as_tensor(np.asarray(pts_xyz, dtype=np.float64), device=device) # (N,3)
 
-    t = torch.as_tensor(G["t_xy"], dtype=torch.float32, device=device)
+    t = torch.as_tensor(G["t_xy"], dtype=torch.float64, device=device)
     if "A2_invT" in G:
-        A2_invT = torch.as_tensor(G["A2_invT"], dtype=torch.float32, device=device)
+        A2_invT = torch.as_tensor(G["A2_invT"], dtype=torch.float64, device=device)
         uv_ctrl = (U - t) @ A2_invT
     elif "A2" in G:
-        A2 = torch.as_tensor(G["A2"], dtype=torch.float32, device=device)
+        A2 = torch.as_tensor(G["A2"], dtype=torch.float64, device=device)
         uv_ctrl = (U - t) @ torch.linalg.inv(A2).T
     elif ("s" in G) and ("R2" in G):
-        s = torch.as_tensor(G["s"], dtype=torch.float32, device=device)
-        R2 = torch.as_tensor(G["R2"], dtype=torch.float32, device=device)
+        s = torch.as_tensor(G["s"], dtype=torch.float64, device=device)
+        R2 = torch.as_tensor(G["R2"], dtype=torch.float64, device=device)
         uv_ctrl = ((U - t) @ R2) / s
     else:
         raise KeyError("G must contain one of: A2_invT, A2, or (s and R2), plus t_xy.")
@@ -600,21 +608,26 @@ def fit_tps_robust(
     def _final_refit(inlier_mask, lam):
         uv_in = uv_ctrl[inlier_mask]
         xyz_in = xyz_ctrl[inlier_mask]
-        tps = ThinPlateSplineSurface3D(device=device, dtype=torch.float32)
+        tps = ThinPlateSplineSurface3D(device=device, dtype=torch.float64)
         tps.fit_from_uv_xyz(
             ctrl_uv=uv_in, targets_xyz=xyz_in, lam=lam, normalize_uv=normalize_uv
         ).to(device)
         residuals_final = _tps_residuals(tps, uv_ctrl, xyz_ctrl)
         return tps, uv_in, xyz_in, residuals_final
 
+    def _out(tps, uv_in, xyz_in, mask, residuals, score):
+        # Back to the caller's device in float32, as the released function returns them.
+        f = lambda a: a.to(device=out_device, dtype=torch.float32)
+        return tps, f(uv_in), f(xyz_in), mask.to(out_device), f(residuals), score
+
     if method == "all":
         inlier_mask = torch.ones(N, device=device, dtype=torch.bool)
         tps_final, uv_in, xyz_in, residuals_final = _final_refit(inlier_mask, lam_final)
         best_score = int(inlier_mask.sum())
-        return tps_final, uv_in, xyz_in, inlier_mask, residuals_final, best_score
+        return _out(tps_final, uv_in, xyz_in, inlier_mask, residuals_final, best_score)
 
     if method == "mad":
-        tps = ThinPlateSplineSurface3D(device=device, dtype=torch.float32)
+        tps = ThinPlateSplineSurface3D(device=device, dtype=torch.float64)
         tps.fit_from_uv_xyz(
             ctrl_uv=uv_ctrl, targets_xyz=xyz_ctrl, lam=lam_hyp, normalize_uv=normalize_uv
         ).to(device)
@@ -625,12 +638,12 @@ def fit_tps_robust(
             median = residuals.median()
             mad = (residuals - median).abs().median()
             scale = 1.4826 * mad + 1e-8
-            thresh = median + mad_thresh * scale
+            thresh = torch.clamp(median + mad_thresh * scale, min=MAD_FLOOR_VOX)
             new_mask = residuals <= thresh
             if int(new_mask.sum()) < 3 or torch.equal(new_mask, inlier_mask):
                 break
             inlier_mask = new_mask
-            tps = ThinPlateSplineSurface3D(device=device, dtype=torch.float32)
+            tps = ThinPlateSplineSurface3D(device=device, dtype=torch.float64)
             tps.fit_from_uv_xyz(
                 ctrl_uv=uv_ctrl[inlier_mask],
                 targets_xyz=xyz_ctrl[inlier_mask],
@@ -641,7 +654,7 @@ def fit_tps_robust(
 
         tps_final, uv_in, xyz_in, residuals_final = _final_refit(inlier_mask, lam_final)
         best_score = int(inlier_mask.sum())
-        return tps_final, uv_in, xyz_in, inlier_mask, residuals_final, best_score
+        return _out(tps_final, uv_in, xyz_in, inlier_mask, residuals_final, best_score)
 
     if method != "ransac":
         raise ValueError("method must be one of {'ransac', 'mad', 'all'}")
@@ -692,7 +705,7 @@ def fit_tps_robust(
         best_inlier_mask = torch.ones(N, device=device, dtype=torch.bool)
 
     tps_final, uv_in, xyz_in, residuals_final = _final_refit(best_inlier_mask, lam_final)
-    return tps_final, uv_in, xyz_in, best_inlier_mask, residuals_final, best_score
+    return _out(tps_final, uv_in, xyz_in, best_inlier_mask, residuals_final, best_score)
 
 
 class ResidualToGSurface3D(torch.nn.Module):
