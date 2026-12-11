@@ -9,6 +9,7 @@ parameter sets for stains/regions that need different settings.
 """
 import contextlib
 import logging
+import math
 import os
 import time
 from matplotlib import pyplot as plt
@@ -83,7 +84,18 @@ FINE_MATCH_Z_HALF_MM = 24.0
 # sheet folds less is kept. Sections whose initial sheet does not fold are not affected.
 FOLD_FIX_INPLANE_SCALES = (0.5, 0.25)
 
+# Warn when the fitted global plane G tilts steeper than this angle (degrees) from the MRI
+# cutting plane. Sparse or noisy matches can fit a degenerate plane without raising an error.
+PLANE_TILT_WARN_DEG = 45.0
+
 logger = logging.getLogger(__name__)
+
+
+def plane_tilt_deg(G):
+    """Tilt angle of the global plane G from the MRI x-y cutting plane, in degrees."""
+    a = float(G["e1"][2])
+    b = float(G["e2"][2])
+    return math.degrees(math.atan(math.hypot(a, b)))
 
 
 def _to_np(x):
@@ -501,7 +513,14 @@ def _register(load, section_id, out_dir, *,
         clean_matches_common, x_range_final, y_range_final,
         mri_hw=(Hm_fit, Wm_fit), hist_hw=(Hc, Wc), robust=True,
     )
-    logger.info("Fitted initial in-plane G")
+    tilt_deg = plane_tilt_deg(G)
+    logger.info(f"Fitted initial in-plane G (plane tilt {tilt_deg:.1f} deg)")
+    if tilt_deg > PLANE_TILT_WARN_DEG:
+        logger.warning(
+            f"Initial global plane G is steeply tilted ({tilt_deg:.1f} deg > "
+            f"{PLANE_TILT_WARN_DEG:.0f} deg, {len(clean_matches_common)} matches); "
+            "check the QC figures — sparse or noisy matches may have produced a degenerate plane."
+        )
 
     # Histology image and mask on the common canvas as (1, Hc, Wc) sitk images.
     proc_Ih_common_arr = hist_common.astype(np.float32)[None, ...]
