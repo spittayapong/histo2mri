@@ -48,9 +48,9 @@ def voxel_index_affine_hr_to_lr(spacing_hr, spacing_lr):
 def anti_alias_sigma_mm(spacing_hr, spacing_mri):
     """Gaussian sigma, in mm per axis, for downsampling spacing_hr to spacing_mri.
 
-    The usual anti-aliasing rule is sigma = (f - 1) / 2 input pixels for a downsampling
-    factor f. Here f = spacing_mri / spacing_hr per axis, so in physical units that is
-    simply (spacing_mri - spacing_hr) / 2, independent of the pixel size. An axis that is
+    Uses sigma = (f - 1) / 4 input pixels for a downsampling factor f = spacing_mri / spacing_hr,
+    which in physical units is (spacing_mri - spacing_hr) / 4 (~0.10 mm for 0.4 mm MRI),
+    preserving anatomical edge contrast while suppressing sub-voxel texture. An axis that is
     not downsampled gets 0.
 
     Args:
@@ -59,7 +59,7 @@ def anti_alias_sigma_mm(spacing_hr, spacing_mri):
     Returns:
         (x, y, z) sigma in mm.
     """
-    return tuple(max(0.0, (float(m) - float(h)) / 2.0) for h, m in zip(spacing_hr, spacing_mri))
+    return tuple(max(0.0, (float(m) - float(h)) / 4.0) for h, m in zip(spacing_hr, spacing_mri))
 
 
 def _smooth_in_plane(img, sigma_mm):
