@@ -32,7 +32,7 @@ from scipy.ndimage import (
     map_coordinates,
 )
 from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
-from .qc import plot_mri_on_histology
+from .qc import auto_checker_tile_size, plot_mri_on_histology
 from .sampling import sample_mri_cubic_3d
 import logging
 
@@ -636,7 +636,7 @@ def mri_on_histology_space(
     occ_thresh=0.05,
     sigma_scale=0.35,
     show_proc_img=False,
-    tile_size=348,
+    tile_size=None,
     save_file=None,
     save_file_single=None,
     verbose=True,
@@ -668,7 +668,8 @@ def mri_on_histology_space(
         occ_thresh: support threshold for build_target_valid_mask().
         sigma_scale: smoothing scale for build_target_valid_mask().
         show_proc_img: if True, draw the QC overlay.
-        tile_size: checkerboard tile size for the QC overlay, HR pixels.
+        tile_size: checkerboard tile size for the QC overlay in HR pixels. None targets six tiles
+            across the shorter side, rounded to 64 px for sides of at least 384 px.
         save_file: optional output path for the multi-panel QC figure.
         save_file_single: optional output path for a single image of the MRI
             in histology space.
@@ -716,6 +717,8 @@ def mri_on_histology_space(
     )
 
     if show_proc_img:
+        if tile_size is None:
+            tile_size = auto_checker_tile_size(mri_on_hr.shape)
         plot_mri_on_histology(
             mri_on_hr, Ih_hr, Mh_hr,
             tile_size=tile_size,

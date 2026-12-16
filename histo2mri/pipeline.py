@@ -23,9 +23,10 @@ from .matching import match_patches, rescale_histology, search_patch_config, sea
 from .outliers import filter_outliers
 from .plane import fit_global_plane, matches_to_common_canvas
 from .preprocessing import prepare_histology, prepare_mri_slab, resample_histo_to_mri
-from .qc import (figures_hidden, plot_histology_in_mri_space, plot_mri_on_histology_rgb, plot_mri_on_sheet,
-                 plot_roi_support, show_matched_pairs, visualize_roi_from_matches)
+from .qc import (auto_checker_tile_size, figures_hidden, plot_histology_in_mri_space, plot_mri_on_histology_rgb, plot_mri_on_sheet,
+                 plot_preprocessed_inputs, plot_roi_support, show_matched_pairs, visualize_roi_from_matches)
 from .refine import prepare_coords_from_G_canvas, refine_curved_sheet, sheet_folding_pct, tps_sheet_xyz_norm
+from .sampling import _prepare_data_tensor, sample_mri_cubic_3d
 from .tps import (InplaneScaledResidual, ResidualToGSurface3D, fit_residual_tps2d, fit_residual_tps3d,
                   fit_tps_robust, resample_histology_on_surface)
 
@@ -159,10 +160,11 @@ def _section_log(log_path):
 
 
 def register_section(bids_root, subject, sample, out_dir, *, stain=None, histo_root=None,
+                     mri_root=None,
                      profile="default", device=None, ransac_sample_size=5,
                      pad_multiple=64, pclip=(1, 99), scale_max=1.30, scale_step=0.05,
                      lam_area=2.0, lam_shape=0.0, w_rigid_mode="mask",
-                     mri_on_histo_tile_size=348, matcher_settings=None, save_roi_qc=False,
+                     mri_on_histo_tile_size=None, matcher_settings=None, save_roi_qc=True,
                      verbose=False):
     """Register one histology section to its MRI volume and save the transform.
 
@@ -191,6 +193,9 @@ def register_section(bids_root, subject, sample, out_dir, *, stain=None, histo_r
             section's sidecars by io.load_section.
         histo_root: Root of the cleanslide derivative holding the cleaned histology;
             defaults to <bids_root>/derivatives/cleanslide.
+        mri_root: Root of a prepared-MRI derivative (histo2mri.mriprep.preprocess_bids)
+            to read the MRI and its brain mask from; defaults to the dataset's own T1w and
+            derivatives/brainmask (see io.resolve_section).
         profile: Key of PROFILES selecting the outlier-filter and refinement settings.
         device: torch device (or string) for matching, TPS fitting and refinement; defaults
             to "cuda:0" when CUDA is available, otherwise "cpu".
@@ -207,10 +212,11 @@ def register_section(bids_root, subject, sample, out_dir, *, stain=None, histo_r
         w_rigid_mode: Spatial weight map of the rigidity terms: "mask", "conf", "edge" or
             "none" (see losses._build_rigidity_weight).
         mri_on_histo_tile_size: Checkerboard tile size (HR pixels) of the MRI-on-histology
-            figures.
+            figures. None uses about one sixth of the shorter side, rounded to the
+            nearest 64 px for sides of at least 384 px.
         matcher_settings: Patch-matcher settings; defaults to MATCHER_SETTINGS. The device
             is added automatically.
-        save_roi_qc: Also save the three ROI QC figures (matched patch pairs, 3D view of the
+        save_roi_qc: Save the three ROI QC figures by default (matched patch pairs, 3D view of the
             matches, hull support on histology and ROI plane).
         verbose: When True, print each step as it starts ("[k/N] name"), display the QC
             figures where the Matplotlib backend can, and print extra detail of the
@@ -219,16 +225,19 @@ def register_section(bids_root, subject, sample, out_dir, *, stain=None, histo_r
 
     Files written to out_dir (prefix <sub-X>_<sample-Y>_<stain-Z>):
         _process.log: Log of this section (overwritten on each call).
-        _histo_in_mri_space_all.png: Histology resampled onto the canvas, valid region,
+        _qc_01_preprocessed_inputs.png: Prepared histology, MRI slice and masks.
+        _qc_02_patch_matches.png, _qc_03_roi_plane_3d.png, _qc_04_roi_support.png:
+            ROI figures (unless save_roi_qc=False).
+        _qc_05_initial_surface.png: Histology and MRI on G plus residual TPS before refinement.
+        _qc_06_refined_sheet.png: Histology resampled onto the canvas, valid region,
             MRI on the final sheet and their checkerboard.
+        _qc_07_sheet_in_mri_volume.png: Sheet in 3D and its intersections with MRI slices.
         _histo_in_mri_space.png: The histology-on-sheet panel alone.
-        _mri_on_histo_all.png, _mri_on_histo.png: MRI resampled into HR histology pixels
+        _qc_08_mri_on_histology.png, _mri_on_histo.png: MRI resampled into HR histology pixels
             (composite with checkerboards, and the MRI alone). Skipped when there is no
             usable support.
-        _mri_on_histo_rgb.png: Overlay on the RGB histology; only when an RGB image exists
+        _qc_09_mri_on_histology_rgb.png: Overlay on the RGB histology; only when an RGB image exists
             and the previous step was not skipped.
-        _roi_pairs.png, _roi_3d.png, _roi_support.png: ROI QC figures; only with
-            save_roi_qc=True.
         _transform_grid.npz: The transform, with keys
             A_common_to_hr: (4, 4) float64 index affine mapping a homogeneous
                 common-canvas histology pixel (x, y, z, 1) to an HR histology pixel index
@@ -285,9 +294,10 @@ def register_section(bids_root, subject, sample, out_dir, *, stain=None, histo_r
             example too few matches) propagate unchanged.
     """
     # Resolved before the log is opened, because the log file is named after the section.
-    section_id = resolve_section(bids_root, subject, sample, stain, histo_root)["base"]
+    section_id = resolve_section(bids_root, subject, sample, stain, histo_root, mri_root)["base"]
     return _run_section(
-        lambda: load_section(bids_root, subject, sample, stain, histo_root=histo_root),
+        lambda: load_section(bids_root, subject, sample, stain, histo_root=histo_root,
+                             mri_root=mri_root),
         section_id, out_dir,
         profile=profile, device=device, ransac_sample_size=ransac_sample_size,
         pad_multiple=pad_multiple, pclip=pclip, scale_max=scale_max, scale_step=scale_step,
@@ -311,7 +321,7 @@ def register_files(histo, histo_mask, mri, mri_mask, out_dir, *, orientation, pi
                    profile="default", device=None, ransac_sample_size=5,
                    pad_multiple=64, pclip=(1, 99), scale_max=1.30, scale_step=0.05,
                    lam_area=2.0, lam_shape=0.0, w_rigid_mode="mask",
-                   mri_on_histo_tile_size=348, matcher_settings=None, save_roi_qc=False,
+                   mri_on_histo_tile_size=None, matcher_settings=None, save_roi_qc=True,
                    verbose=False):
     """Register one histology section given as explicit files, without a BIDS dataset.
 
@@ -378,7 +388,7 @@ def _run_section(load, section_id, out_dir, *, profile, device, matcher_settings
 
 def _register(load, section_id, out_dir, *,
               profile, device, ransac_sample_size, pad_multiple, pclip, scale_max, scale_step,
-              lam_area, lam_shape, w_rigid_mode, mri_on_histo_tile_size, save_roi_qc, verbose,
+              lam_area, lam_shape, w_rigid_mode, mri_on_histo_tile_size=None, save_roi_qc, verbose,
               settings, matcher):
     """Body of register_section and register_files, run while the section log is attached.
 
@@ -446,6 +456,11 @@ def _register(load, section_id, out_dir, *,
     )
     logger.info(f"Best patch:{best_patch} hist_stride:{best_hist_stride} mri_stride:{best_mri_stride} "
                  f"z_center:{z_center}")
+
+    plot_preprocessed_inputs(
+        proc_Ih, proc_Mh, slab_Im, slab_Mm, int(z_center),
+        save_file=os.path.join(out_dir, f"{section_id}_qc_01_preprocessed_inputs.png"),
+    )
 
     # ---- Fine matching (proc -> scaled histology), restricted to z_center +/- FINE_MATCH_Z_HALF_MM ----
     _progress("Fine patch matching", verbose)
@@ -644,14 +659,15 @@ def _register(load, section_id, out_dir, *,
         xyz = tps_sheet_xyz_norm(sheet, G, uv_canvas, Hc, Wc, *dims_xyz, device, ctrl_uv=uv_in2,
                                  sigma_uv=20.0, min_conf=0.25, max_disp_vox=clamp_vox)
         inside = _to_np(((xyz >= 0) & (xyz <= 1)).all(dim=-1))
-        return sheet_folding_pct(xyz, inside & valid_hist & hist_mask_on_init_tps, dims_xyz, G)
+        valid = inside & valid_hist & hist_mask_on_init_tps
+        return sheet_folding_pct(xyz, valid, dims_xyz, G), xyz, valid
 
-    fold_initial = _initial_folding(tps3d_res)
+    fold_initial, xyz_norm_init, valid_init = _initial_folding(tps3d_res)
     tps3d_res_shrunk = None
     if fold_initial > 0.0:
         for inplane_scale in FOLD_FIX_INPLANE_SCALES:
             tps3d_res_shrunk = InplaneScaledResidual(tps3d_res, G["n"], inplane_scale)
-            fold_shrunk = _initial_folding(tps3d_res_shrunk)
+            fold_shrunk, xyz_shrunk, valid_shrunk = _initial_folding(tps3d_res_shrunk)
             if fold_shrunk <= 0.0:
                 break
         logger.info(f"Fold fix - initial sheet folds on {fold_initial:.3f}% of the canvas; "
@@ -684,6 +700,7 @@ def _register(load, section_id, out_dir, *,
                     f"{'using the scaled residual' if use_shrunk else 'keeping the original'}")
         if use_shrunk:
             init_tps_abs, refined, fold_final = result_shrunk
+            xyz_norm_init, valid_init = xyz_shrunk, valid_shrunk
         del result_shrunk
     (xyz_norm_final, mri_on_final_sheet, valid_mri,
      _xyz_norm_base, _conf, _phi, _n0, _alpha, _rf_psi, _rf_beta) = refined
@@ -691,12 +708,26 @@ def _register(load, section_id, out_dir, *,
 
     # ---- QC figures in MRI (sheet) space ----
     _progress("QC figures in MRI space", verbose)
+    # Use the winning candidate's pre-warm-start coordinates from the fold check.
+    # Sample with the same cubic kernel and border handling as the final sheet.
+    with torch.no_grad():
+        mri_on_init = sample_mri_cubic_3d(
+            _prepare_data_tensor(slab_Im, device),
+            xyz_norm_init * (xyz_norm_init.new_tensor(dims_xyz) - 1),
+            kernel="catmull-rom", padding_mode="border",
+        )[0, 0].cpu().numpy()
+    plot_mri_on_sheet(
+        hist_on_init_tps=hist_on_init_tps, valid_display=valid_init,
+        mri_on_final_sheet=mri_on_init, title="Initial Surface (before refinement)",
+        save_file=os.path.join(out_dir, f"{section_id}_qc_05_initial_surface.png"),
+    )
+
     # Valid canvas pixels: sheet inside the MRI, histology lookup inside the image and the mask.
     valid_display = valid_mri & valid_hist & hist_mask_on_init_tps
     plot_mri_on_sheet(
         hist_on_init_tps=hist_on_init_tps, valid_display=valid_display,
-        mri_on_final_sheet=mri_on_final_sheet,
-        save_file=os.path.join(out_dir, f"{section_id}_histo_in_mri_space_all.png"),
+        mri_on_final_sheet=mri_on_final_sheet, title="Refined Sheet",
+        save_file=os.path.join(out_dir, f"{section_id}_qc_06_refined_sheet.png"),
     )
     # plot_mri_on_sheet's save_file_single saves only the MRI-on-sheet panel, so the
     # "Target Histology on Sheet" panel is saved separately.
@@ -720,7 +751,7 @@ def _register(load, section_id, out_dir, *,
         xyz_norm_final=_to_np(xyz_norm_final), valid_surf=_to_np(valid_display),
         histo_on_surface=_to_np(hist_on_init_tps),
         mri_zyx=sitk.GetArrayFromImage(slab_Im), mri_size=slab_Im.GetSize(),
-        save_file=os.path.join(out_dir, f"{section_id}_histo_in_mri_volume.png"),
+        save_file=os.path.join(out_dir, f"{section_id}_qc_07_sheet_in_mri_volume.png"),
         histo_rgb_on_surface=histo_rgb_on_surface,
     )
 
@@ -809,26 +840,31 @@ def _save_target_histo_on_sheet(section_id, out_dir, hist_on_init_tps, valid_dis
 
     save_path = os.path.join(out_dir, f"{section_id}_histo_in_mri_space.png")
     fig, ax = plt.subplots(figsize=(6, 6))
-    ax.imshow(h_disp, cmap="gray", origin="lower")
+    ax.imshow(h_disp, cmap="gray")
     ax.axis("off")
     fig.tight_layout(pad=0)
     fig.savefig(save_path, dpi=300, bbox_inches="tight", pad_inches=0)
     plt.close(fig)
 
 
-def _save_mri_on_histo_space(section_id, out_dir, tile_size, verbose, Ih_hr, Mh_hr,
+def _save_mri_on_histo_space(section_id, out_dir, *, tile_size=None, verbose, Ih_hr, Mh_hr,
                               proc_Ih, scaled_proc_Ih, A_hr_to_proc, oy_h, ox_h,
                               xyz_norm_final, xy_map_sym, valid_display, mri_on_final_sheet,
                               slab_Im, device, Ih_rgb_hr=None):
     """Resample the MRI into HR histology pixels and save the overlay figures.
 
-    Calls inverse.mri_on_histology_space (which writes <prefix>_mri_on_histo_all.png and
+    Calls inverse.mri_on_histology_space (which writes <prefix>_qc_08_mri_on_histology.png and
     <prefix>_mri_on_histo.png), logs the HR coverage, and, when RGB histology is available,
-    writes <prefix>_mri_on_histo_rgb.png. A ValueError from the resampling (empty histology
+    writes <prefix>_qc_09_mri_on_histology_rgb.png. A ValueError from the resampling (empty histology
     mask or empty valid_display) is logged and the step is skipped.
     """
-    save_file = os.path.join(out_dir, f"{section_id}_mri_on_histo_all.png")
+    save_file = os.path.join(out_dir, f"{section_id}_qc_08_mri_on_histology.png")
     save_file_single = os.path.join(out_dir, f"{section_id}_mri_on_histo.png")
+
+    # Share one tile across both figures without copying the full slide.
+    resolved_tile = tile_size
+    if resolved_tile is None:
+        resolved_tile = auto_checker_tile_size(sitk.GetArrayViewFromImage(Ih_hr).shape[-2:])
 
     try:
         mri_on_hr_updated, final_valid_hr, _, _, _ = mri_on_histology_space(
@@ -839,7 +875,7 @@ def _save_mri_on_histo_space(section_id, out_dir, tile_size, verbose, Ih_hr, Mh_
             xyz_norm_final=xyz_norm_final, xy_map_sym=xy_map_sym,
             valid_display=valid_display, mri_on_final_sheet=mri_on_final_sheet,
             device=device, tile_hw=512,
-            show_proc_img=True, tile_size=tile_size,
+            show_proc_img=True, tile_size=resolved_tile,
             save_file=save_file, save_file_single=save_file_single,
             verbose=verbose,
         )
@@ -858,24 +894,24 @@ def _save_mri_on_histo_space(section_id, out_dir, tile_size, verbose, Ih_hr, Mh_
     arr_Ih_hr_2d = arr_Ih_hr[0] if arr_Ih_hr.ndim == 3 and arr_Ih_hr.shape[0] == 1 else arr_Ih_hr
     arr_Ih_rgb_hr = sitk.GetArrayFromImage(Ih_rgb_hr)[0]
 
-    save_file_rgb = os.path.join(out_dir, f"{section_id}_mri_on_histo_rgb.png")
+    save_file_rgb = os.path.join(out_dir, f"{section_id}_qc_09_mri_on_histology_rgb.png")
     plot_mri_on_histology_rgb(arr_Ih_hr_2d, arr_Ih_rgb_hr, mri_on_hr_updated,
-                            tile=tile_size, save_file=save_file_rgb)
+                            tile=resolved_tile, save_file=save_file_rgb)
 
 
 
 def _save_roi_qc(section_id, out_dir, all_matches, clean_matches, best_patch,
                  slab_Im, scaled_proc_Ih, plane_img, x0, y0, z_min, z_max):
-    """Save the three ROI QC figures (<prefix>_roi_pairs.png, _roi_3d.png, _roi_support.png)."""
+    """Save the matched patches, 3D plane and ROI support (stages 02–04)."""
     prefix = os.path.join(out_dir, f"{section_id}")
     show_matched_pairs(
         clean_matches, all_matches["hist_img"], all_matches["mri_img"],
-        patch=best_patch, ncols=2, save_file=f"{prefix}_roi_pairs.png",
+        patch=best_patch, ncols=2, save_file=f"{prefix}_qc_02_patch_matches.png",
         hist_mask=all_matches["hist_mask"], mri_mask=all_matches["mri_mask"],
     )
     visualize_roi_from_matches(
         matches=clean_matches, mri_vol=slab_Im, z_min=z_min, z_max=z_max, mode="mip",
-        save_file=f"{prefix}_roi_3d.png",
+        save_file=f"{prefix}_qc_03_roi_plane_3d.png",
     )
     plot_roi_support(clean_matches, scaled_proc_Ih, plane_img, x0, y0,
-                     save_file=f"{prefix}_roi_support.png")
+                     save_file=f"{prefix}_qc_04_roi_support.png")

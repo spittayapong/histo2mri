@@ -181,7 +181,7 @@ def _histo_root(bids_root, histo_root):
     return histo_root or os.path.join(bids_root, "derivatives", BIDS_HISTO_SOURCE)
 
 
-def resolve_section(bids_root, subject, sample, stain=None, histo_root=None):
+def resolve_section(bids_root, subject, sample, stain=None, histo_root=None, mri_root=None):
     """Find the files of one section in a BIDS dataset.
 
     Args:
@@ -192,6 +192,9 @@ def resolve_section(bids_root, subject, sample, stain=None, histo_root=None):
             subject and sample identify exactly one section.
         histo_root: Root of the cleanslide derivative holding the cleaned histology;
             defaults to <bids_root>/derivatives/cleanslide.
+        mri_root: Root of a prepared-MRI derivative (histo2mri.mriprep.preprocess_bids)
+            holding <sub>/anat/<sub>_T1w.nii.gz and <sub>_desc-brain_mask.nii.gz; when None,
+            the MRI is read from the dataset and its mask from derivatives/brainmask.
     Returns:
         Dict of paths with the keys "histo_gray", "histo_mask", "histo_rgb",
         "histo_sidecar", "section_sidecar", "mri", "mri_mask", plus "subject", "sample",
@@ -219,15 +222,21 @@ def resolve_section(bids_root, subject, sample, stain=None, histo_root=None):
 
     base = os.path.basename(candidates[0])[: -len(suffix)]
     found_stain = base.split("_stain-")[1]
+    if mri_root:
+        mri = os.path.join(mri_root, sub, "anat", f"{sub}_T1w.nii.gz")
+        mri_mask = os.path.join(mri_root, sub, "anat", f"{sub}_desc-brain_mask.nii.gz")
+    else:
+        mri = os.path.join(bids_root, sub, "anat", f"{sub}_T1w.nii.gz")
+        mri_mask = os.path.join(bids_root, "derivatives", BIDS_MRI_MASK_SOURCE, sub, "anat",
+                                f"{sub}_desc-brain_mask.nii.gz")
     return {
         "histo_gray": candidates[0],
         "histo_mask": os.path.join(histo_dir, f"{base}_desc-tissue_mask.tif"),
         "histo_rgb": os.path.join(histo_dir, f"{base}_desc-cleanrgb_BF.tif"),
         "histo_sidecar": os.path.join(histo_dir, f"{base}_desc-clean_BF.json"),
         "section_sidecar": os.path.join(bids_root, sub, "micr", f"{base}_BF.json"),
-        "mri": os.path.join(bids_root, sub, "anat", f"{sub}_T1w.nii.gz"),
-        "mri_mask": os.path.join(bids_root, "derivatives", BIDS_MRI_MASK_SOURCE, sub, "anat",
-                                 f"{sub}_desc-brain_mask.nii.gz"),
+        "mri": mri,
+        "mri_mask": mri_mask,
         "subject": sub,
         "sample": samp,
         "stain": found_stain,
@@ -702,7 +711,8 @@ def load_files(histo, histo_mask, mri, mri_mask, *, orientation, pixel_size_mm,
 
 
 def load_section(bids_root, subject, sample, stain=None, *,
-                 orientation=None, rotation=None, flip=None, spacing=None, histo_root=None):
+                 orientation=None, rotation=None, flip=None, spacing=None, histo_root=None,
+                 mri_root=None):
     """Load one section's histology, its mask, the optional RGB histology, the MRI and its mask.
 
     Finds the section's files in the BIDS dataset (resolve_section), reads the placement
@@ -720,6 +730,7 @@ def load_section(bids_root, subject, sample, stain=None, *,
         flip: Override for SectionFlip, as the letters x/y/z.
         spacing: Override for the histology (x, y, z) spacing in mm.
         histo_root: Root of the cleanslide derivative; see resolve_section.
+        mri_root: Root of a prepared-MRI derivative; see resolve_section.
     Returns:
         Dict with sitk images "Ih_hr" (HR histology), "Mh_hr" (HR histology mask), "Im"
         (MRI), "Mm" (MRI mask) and "Ih_rgb_hr" (RGB histology, or None if no file exists),
@@ -729,7 +740,7 @@ def load_section(bids_root, subject, sample, stain=None, *,
         FileNotFoundError: If a required file is missing.
         ValueError: If a sidecar field or an override is malformed.
     """
-    paths = resolve_section(bids_root, subject, sample, stain, histo_root)
+    paths = resolve_section(bids_root, subject, sample, stain, histo_root, mri_root)
 
     metadata = read_section_metadata(paths["section_sidecar"])
     orientation = metadata["orientation"] if orientation is None else orientation

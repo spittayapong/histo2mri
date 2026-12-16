@@ -22,7 +22,7 @@ import torch
 import math
 import contextlib
 from matplotlib.path import Path
-from scipy.spatial import ConvexHull
+from scipy.spatial import ConvexHull, QhullError
 from .canvas import _to_zyx_volume, fit_plane_z_ax_by_c
 from .outliers import _extract_match_points
 from .sampling import apply_lut_monotone, make_monotone_lut, robust01
@@ -97,6 +97,29 @@ def show_proc_image(img, mask, title, idx=0, save_file=None):
         plt.close(fig2)
 
         logger.debug(f'Saved histology image to: {save_file}')
+
+
+def plot_preprocessed_inputs(proc_Ih, proc_Mh, slab_Im, slab_Mm, z_center, save_file):
+    """Show the prepared histology and the selected MRI slice alongside their masks."""
+    hist = sitk.GetArrayViewFromImage(proc_Ih)[0]
+    tissue = sitk.GetArrayViewFromImage(proc_Mh)[0]
+    mri = sitk.GetArrayViewFromImage(slab_Im)[z_center]
+    brain = sitk.GetArrayViewFromImage(slab_Mm)[z_center]
+    panels = (
+        (hist, "Prepared Histology"),
+        (tissue > 0, "Tissue Mask"),
+        (np.where(brain > 0, mri, 0), f"Prepared MRI (z = {z_center})"),
+        (brain > 0, "Brain Mask"),
+    )
+    fig, axes = plt.subplots(1, 4, figsize=(18, 5))
+    for ax, (image, title) in zip(axes, panels):
+        ax.imshow(image, cmap="gray", origin="upper", interpolation="nearest")
+        ax.set_title(title)
+        ax.axis("off")
+    fig.tight_layout()
+    fig.savefig(save_file, dpi=200, bbox_inches="tight")
+    _show()
+    plt.close(fig)
 
 
 def show_matched_pairs(
@@ -410,11 +433,20 @@ def plot_roi_support(clean_matches, scaled_proc_Ih, plane_img, x0, y0, step=1.0,
     if h.ndim == 3:
         h = h[0]
 
+    def support_polygon(points):
+        # Sparse sections can have collinear centres. A zero-area support
+        # must not abort registration now that this figure is on by default.
+        try:
+            return points[ConvexHull(points).vertices]
+        except QhullError:
+            logger.warning("Degenerate ROI support, displaying match centres only.")
+            return np.empty((0, 2), dtype=points.dtype)
+
     # Histology support
     pts_hist = np.array([[m["hist_center_yx"][1], m["hist_center_yx"][0]] for m in clean_matches], dtype=np.float32)  # (x,y)
     if len(pts_hist) < 3:
         raise ValueError("Need >=3 clean_matches for histology hull.")
-    poly_h = pts_hist[ConvexHull(pts_hist).vertices]
+    poly_h = support_polygon(pts_hist)
     H, W = h.shape
     yy, xx = np.mgrid[0:H, 0:W]
     hist_cov = float(Path(poly_h).contains_points(np.c_[xx.ravel(), yy.ravel()]).mean())
@@ -431,7 +463,7 @@ def plot_roi_support(clean_matches, scaled_proc_Ih, plane_img, x0, y0, step=1.0,
     pts_px_in = np.stack([px, py], axis=1)[in_img]
     if len(pts_px_in) < 3:
         raise ValueError("Need >=3 MRI points inside the plane image for the plane hull.")
-    poly_p = pts_px_in[ConvexHull(pts_px_in).vertices]
+    poly_p = support_polygon(pts_px_in)
     yyg, xxg = np.mgrid[0:Hp, 0:Wp]
     inside_p = Path(poly_p).contains_points(np.c_[xxg.ravel(), yyg.ravel()]).reshape(Hp, Wp)
     plane_cov_all = float(inside_p.mean())
@@ -441,12 +473,14 @@ def plot_roi_support(clean_matches, scaled_proc_Ih, plane_img, x0, y0, step=1.0,
     fig, axes = plt.subplots(1, 2, figsize=(12, 6))
     axes[0].imshow(h, cmap="gray")
     axes[0].scatter(pts_hist[:, 0], pts_hist[:, 1], s=8, c="lime")
-    axes[0].plot(np.r_[poly_h[:, 0], poly_h[0, 0]], np.r_[poly_h[:, 1], poly_h[0, 1]], c="cyan", lw=1.2)
+    if len(poly_h):
+        axes[0].plot(np.r_[poly_h[:, 0], poly_h[0, 0]], np.r_[poly_h[:, 1], poly_h[0, 1]], c="cyan", lw=1.2)
     axes[0].set_title(f"Histology support (hull cov={hist_cov:.3f})")
     axes[0].axis("off")
     axes[1].imshow(np.nan_to_num(plane_img, nan=0.0), cmap="gray")
     axes[1].scatter(pts_px_in[:, 0], pts_px_in[:, 1], s=8, c="lime")
-    axes[1].plot(np.r_[poly_p[:, 0], poly_p[0, 0]], np.r_[poly_p[:, 1], poly_p[0, 1]], c="cyan", lw=1.2)
+    if len(poly_p):
+        axes[1].plot(np.r_[poly_p[:, 0], poly_p[0, 0]], np.r_[poly_p[:, 1], poly_p[0, 1]], c="cyan", lw=1.2)
     axes[1].set_title(f"Plane support (all={plane_cov_all:.3f}, valid={plane_cov_valid:.3f})")
     axes[1].axis("off")
     plt.tight_layout()
@@ -472,13 +506,14 @@ def plot_mri_on_sheet(
     show_checker=True,
     checker_tile=24,
     flip_display=False,
+    title=None,
 ):
-    """Plot the histology and the MRI on the refined sheet side by side.
+    """Plot the histology and the MRI on a sheet side by side.
 
     Both images live on the sheet (common-canvas) grid. They are set to 0
     outside ``valid_display`` and optionally flipped vertically. Panels:
     histology on the sheet, the valid display mask, the MRI sampled on the
-    final sheet, and (if ``show_checker``) a checkerboard of the two images,
+    sheet, and (if ``show_checker``) a checkerboard of the two images,
     each min-max normalized. The figure is saved at 300 dpi to ``save_file``;
     ``save_file_single`` saves the MRI panel alone.
 
@@ -486,12 +521,13 @@ def plot_mri_on_sheet(
         hist_on_init_tps: Histology resampled on the initial surface (G plus
             residual TPS), array/tensor/SimpleITK image [H, W] or [1, H, W].
         valid_display: Display mask of the same shape (> 0.5 is valid).
-        mri_on_final_sheet: MRI sampled on the refined sheet, same shape.
+        mri_on_final_sheet: MRI sampled on the displayed sheet, same shape.
         save_file: Optional output path for the full figure.
         save_file_single: Optional output path for the MRI-only image.
         show_checker: Add the checkerboard panel.
         checker_tile: Checkerboard tile size in pixels.
         flip_display: Flip all images vertically before display.
+        title: Optional figure title identifying the registration stage.
 
     Returns:
         Tuple (h_disp, v_float, r_disp, v): masked (and possibly flipped)
@@ -553,7 +589,9 @@ def plot_mri_on_sheet(
     ax[1].set_title("Valid Display Region")
 
     ax[2].imshow(r_disp, cmap="gray")
-    ax[2].set_title("MRI on Final Sheet")
+    ax[2].set_title("MRI on Sheet")
+    if title:
+        fig.suptitle(title, fontsize=16)
 
     if show_checker:
         ax[3].imshow(_checker(h_disp, r_disp, tile=checker_tile), cmap="gray")
@@ -602,6 +640,14 @@ def normalize_image(img, eps=1e-8):
     min_val = img.min()
     max_val = img.max()
     return (img - min_val) / (max_val - min_val + eps)
+
+
+def auto_checker_tile_size(shape_hw, target_tiles=6):
+    """Aim for six tiles across the shorter HR side, rounding to 64 px from 384 px up."""
+    short = min(shape_hw)
+    if short < 384:
+        return max(1, short // target_tiles)
+    return max(64, int(round((short / target_tiles) / 64.0)) * 64)
 
 
 def checker_mask(shape, tile_size):
@@ -885,14 +931,14 @@ def plot_mri_on_histology_rgb(
     ax[0, 1].imshow(m01_disp, cmap="gray")
     ax[0, 1].set_title("MRI (robust01)")
     ax[0, 2].imshow(checker_lut_disp, cmap="gray")
-    ax[0, 2].set_title(f"Checkerboard LUT (tile={tile})")
+    ax[0, 2].set_title(f"Checkerboard (tile={tile})")
 
     ax[1, 0].imshow(rgb_disp)
     ax[1, 0].set_title("RGB Histo")
     ax[1, 1].imshow(m01_disp, cmap="gray")
     ax[1, 1].set_title("MRI on Histo")
     ax[1, 2].imshow(checker_rgb_disp)
-    ax[1, 2].set_title(f"Checkerboard RGB (tile={tile})")
+    ax[1, 2].set_title(f"Checkerboard (tile={tile})")
 
     for a in ax.ravel():
         a.axis("off")
@@ -939,6 +985,40 @@ def _plot_surface(z_tensor, title, save_file=None):
     plt.close(fig)
 
 
+def _rasterize_sheet(xyz, colour, valid, shape_zyx):
+    """Rasterize valid sheet nodes and their connecting quads into an RGBA voxel grid.
+
+    xyz and colour contain the valid nodes in row-major order. Subdivide each
+    intact quad at half-voxel intervals or finer, interpolating both position
+    and colour. Never bridge a hole in the validity mask or dilate the sheet.
+    """
+    overlay = np.zeros((*shape_zyx, 4), dtype=np.uint8)
+
+    def paint(points, rgb):
+        x, y, z = np.rint(points).astype(np.intp).T
+        overlay[z, y, x, :3] = np.rint(rgb * 255).astype(np.uint8)
+        overlay[z, y, x, 3] = 255
+
+    # Keep isolated nodes and thin mask boundaries even without a complete quad.
+    paint(xyz, colour)
+    nodes = np.full(valid.shape, -1, dtype=np.intp)
+    nodes[valid] = np.arange(len(xyz))
+    quads = np.stack((nodes[:-1, :-1], nodes[:-1, 1:],
+                      nodes[1:, :-1], nodes[1:, 1:]), axis=-1)
+    quads = quads[(quads >= 0).all(axis=-1)]
+    # Group by span so a single stretched quad does not oversample the whole sheet.
+    spans = np.ptp(xyz[quads], axis=1).max(axis=1)
+    steps = np.maximum(1, np.ceil(2 * spans).astype(int))
+    for n in np.unique(steps):
+        corners = quads[steps == n]
+        positions, colours = xyz[corners], colour[corners]
+        for v in np.linspace(0, 1, n + 1):
+            for u in np.linspace(0, 1, n + 1):
+                weights = np.array([(1 - v) * (1 - u), (1 - v) * u, v * (1 - u), v * u])
+                paint(weights @ positions, weights @ colours)
+    return overlay
+
+
 def plot_histology_in_mri_space(
     xyz_norm_final,
     valid_surf,
@@ -955,8 +1035,8 @@ def plot_histology_in_mri_space(
     positions, coloured by the histology sampled on it, inside the volume's bounding box:
     this is the histology placed in MRI space, and the same geometry a 3D viewer would be
     given. The other three show the MRI slice nearest the sheet's centre along each axis,
-    with the sheet drawn on it in the same histology colours, so the cut can be read against
-    the anatomy. The x slice is rotated 90 degrees clockwise so that y, the viewer's "down"
+    with only the intersecting voxels drawn in the same histology colours.
+    The x slice is rotated 90 degrees clockwise so that y, the viewer's "down"
     axis, runs vertically as in the other two slices; its horizontal axis is then z reversed.
     The histology colours are the RGB image when histo_rgb_on_surface is given, otherwise
     histo_on_surface through a viridis map.
@@ -995,6 +1075,11 @@ def plot_histology_in_mri_space(
         # on a white 3D panel or a grey MRI slice is unreadable.
         colour = plt.cm.viridis(np.clip((grey - lo) / (hi - lo + 1e-8), 0, 1))[:, :3]
 
+    # The display budget applies only to the 3D scatter, never to the slice cuts.
+    vol = np.asarray(mri_zyx)
+    centre = np.round(xyz.mean(axis=0)).astype(int)
+    overlay = _rasterize_sheet(xyz, colour, valid, vol.shape)
+
     # Thin by a stride rather than at random, so the figure is the same on every run.
     if len(xyz) > max_points:
         step = int(np.ceil(len(xyz) / max_points))
@@ -1012,24 +1097,18 @@ def plot_histology_in_mri_space(
     ax3d.set_xlabel('x'); ax3d.set_ylabel('y'); ax3d.set_zlabel('z')
     ax3d.set_title('histology on the sheet, in MRI voxel space')
 
-    # One slice per axis, taken where the sheet is centred along that axis. take() returns
-    # the displayed image, and u/v are the sheet positions as its columns and rows. The x
-    # slice vol[:, :, i] is (Z, Y); rot90(k=-1) makes it (Y, Z reversed), so y is vertical.
-    vol = np.asarray(mri_zyx)
-    n_z = vol.shape[0]
-    centre = np.round(xyz.mean(axis=0)).astype(int)                     # (x, y, z)
+    # Take the same slice and display rotation from the MRI and the RGBA grid.
     panels = (
-        ('x', 0, lambda i: np.rot90(vol[:, :, i], k=-1), (n_z - 1 - xyz[:, 2], xyz[:, 1]),
-         ('z (reversed)', 'y'), ', rotated 90 deg'),
-        ('y', 1, lambda i: vol[:, i, :], (xyz[:, 0], xyz[:, 2]), ('x', 'z'), ''),
-        ('z', 2, lambda i: vol[i, :, :], (xyz[:, 0], xyz[:, 1]), ('x', 'y'), ''),
+        ('x', lambda a, i: np.rot90(a[:, :, i], k=-1), ('z (reversed)', 'y'), ', rotated 90 deg'),
+        ('y', lambda a, i: a[:, i, :], ('x', 'z'), ''),
+        ('z', lambda a, i: a[i, :, :], ('x', 'y'), ''),
     )
-    for panel, (axis_name, axis, take, (u, v), (u_name, v_name), note) in enumerate(panels, start=2):
+    for axis, (axis_name, take, (u_name, v_name), note) in enumerate(panels):
         index = int(np.clip(centre[axis], 0, vol.shape[2 - axis] - 1))
-        ax = fig.add_subplot(1, 4, panel)
-        ax.imshow(take(index), cmap='gray')
-        ax.scatter(u, v, s=1.0, c=colour, linewidths=0)
-        ax.set_title(f'MRI {axis_name} = {index}, sheet on it{note}')
+        ax = fig.add_subplot(1, 4, axis + 2)
+        ax.imshow(take(vol, index), cmap='gray')
+        ax.imshow(take(overlay, index), interpolation='nearest')
+        ax.set_title(f'MRI {axis_name} = {index}, sheet intersection{note}')
         ax.set_xlabel(u_name); ax.set_ylabel(v_name)
         ax.set_xticks([]); ax.set_yticks([])
 

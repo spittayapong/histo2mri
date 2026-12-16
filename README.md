@@ -96,6 +96,7 @@ For all available command-line options, run:
 ```bash
 histo2mri register --help
 histo2mri bids --help
+histo2mri preprocess-mri --help
 ```
 
 ## Input data
@@ -123,6 +124,55 @@ dependency:
 ```bash
 pip install "histo2mri[cleanslide]"
 ```
+
+### MRI preprocessing
+
+The MRI should be a brain-extracted T1w volume with a matching brain mask. A raw T1w head scan
+can be prepared directly with the optional `--preprocess-mri` flag (for `register` and `bids`)
+or the `preprocess-mri` subcommand, which require the optional dependency:
+
+```bash
+pip install "histo2mri[mri]"
+```
+
+The preparation always uses the same steps:
+
+1. N4 bias-field correction (SimpleITK, Otsu foreground mask).
+2. [SynthSeg 2.0](https://github.com/BBillot/SynthSeg) segmentation in its default mode (flip
+   averaging and topology postprocessing), run with ONNX Runtime on the CPU. It uses the
+   `synthseg-2.0.onnx` model of the Neurodesk SynthSeg tool and gives the same labels.
+3. Brain mask: all labels except background, CSF, choroid plexus, the lateral, inferior
+   lateral and third ventricles (labels 0, 4, 5, 14, 24, 31, 43, 44, 63; the fourth ventricle
+   is kept), followed by a 3D binary closing with a 6-connected structuring element.
+4. Masking of the corrected T1w (background = 0), and a crop to the mask plus a 5 mm margin
+   (`--crop-margin-mm`).
+5. If the voxels are anisotropic (largest / smallest spacing > 1.05), resampling to isotropic
+   voxels of the smallest spacing (T1w linear, mask nearest neighbour). Isotropic volumes keep
+   their native voxels.
+
+To prepare a T1w once and check it before registering:
+
+```bash
+histo2mri preprocess-mri --mri sub-01_T1w.nii.gz -o mri/sub-01
+```
+
+This writes `mri/sub-01_T1w.nii.gz`, `mri/sub-01_desc-brain_mask.nii.gz`, a JSON sidecar
+(parameters, measurements and the model's SHA-256) and the QC figure
+`mri/sub-01_qc_00_mri_preproc.png` (the prepared T1w in three planes with the mask outline).
+Check the mask in that figure: a mask that cuts off brain or keeps non-brain tissue does not
+fail, it gives a poor registration.
+
+`register --preprocess-mri` takes the raw T1w as `--mri`, needs no `--mri-mask`, and writes the
+same four files next to its outputs. `bids --preprocess-mri` prepares each selected subject's
+`<sub>/anat/<sub>_T1w.nii.gz` once, into `<output_dir>/mri_preproc/` (with its QC figures in
+`<output_dir>/mri_preproc/qc/`), and does not modify the input dataset; it can be combined with
+`--cleanslide`.
+
+The model (53 MB) is taken from `--synthseg-model PATH`, else from the environment variable
+`HISTO2MRI_SYNTHSEG_MODEL`, else from the cache shared with the Neurodesk SynthSeg tool
+(`$XDG_CACHE_HOME/neurodesk/synthseg/94412cd4ece229ce/synthseg-2.0.onnx`, by default under
+`~/.cache`), where it is downloaded on first use. Every copy is checked against its SHA-256.
+Set `HISTO2MRI_OFFLINE=1` to forbid the download.
 
 ### Section metadata
 
@@ -157,7 +207,8 @@ mask taken from two derivative pipelines. With `<sub>` = `sub-<subject>` and `<b
 
 The histology pixel size comes from `PixelSize` and `PixelSizeUnits` in the cleanslide sidecar,
 not from the command line. The MRI and the brain mask carry their own geometry in their
-headers. The histology derivative is produced by
+headers. With `--preprocess-mri`, `derivatives/brainmask` is not needed: the raw
+`<sub>_T1w.nii.gz` is prepared and the brain mask made (see [MRI preprocessing](#mri-preprocessing)). The histology derivative is produced by
 [cleanslide](https://github.com/spittayapong/cleanslide), which removes the slide background
 and the mounting artifacts, crops to the tissue and segments it.
 
@@ -219,15 +270,42 @@ registration, outputs are organised by subject and section under `<output_dir>/<
 | Output suffix | Description |
 |---|---|
 | `_transform_grid.npz` | Transformation data for bidirectional coordinate mapping. |
-| `_histo_in_mri_space.png` | Histology resampled onto the estimated surface. |
-| `_histo_in_mri_space_all.png` | Registration overview and checkerboard comparison. |
-| `_histo_in_mri_volume.png` | Estimated surface visualised within the 3D MRI volume. |
+| `_histo_in_mri_space.png` | Histology on the refined sheet, with row 0 at the top as in stage 06. |
 | `_mri_on_histo.png` | MRI resampled at the original histology pixel resolution. |
-| `_mri_on_histo_all.png` | MRI-to-histology registration overview. |
-| `_mri_on_histo_rgb.png` | MRI and colour histology overlay, when RGB histology is provided. |
 | `_process.log` | Registration processing log. |
 
-Additional ROI quality-control figures can be generated using `--save-roi-qc`.
+### Stage-by-stage quality control
+
+Both commands save the numbered figures by default. Each filename starts with the section
+prefix. The two single-panel PNGs above are saved separately.
+
+| Output suffix | What to inspect |
+|---|---|
+| `_qc_00_cleanslide_stages.png` | Cleaning stages from the raw slide to the tissue mask and cleaned histology (with `--cleanslide`). |
+| `_qc_00_mri_preproc.png` | Prepared T1w in three planes with the brain mask outline (with `--preprocess-mri`). |
+| `_qc_01_preprocessed_inputs.png` | Prepared histology, tissue mask, masked MRI slice at the selected z centre and brain mask. |
+| `_qc_02_patch_matches.png` | Matched histology and MRI patches, scores and mask overlap. |
+| `_qc_03_roi_plane_3d.png` | Matched points and fitted region-of-interest (ROI) plane in 3D and side views. |
+| `_qc_04_roi_support.png` | Convex hulls of the matches on the histology and ROI plane. |
+| `_qc_05_initial_surface.png` | Histology, valid region, MRI and checkerboard on the initial plane plus residual TPS, before refinement. |
+| `_qc_06_refined_sheet.png` | The same four panels after curved-sheet refinement. |
+| `_qc_07_sheet_in_mri_volume.png` | Full sheet in 3D and three orthogonal MRI slices. Each slice shows only the sheet voxels intersecting it. |
+| `_qc_08_mri_on_histology.png` | MRI on full-resolution histology and checkerboards. |
+| `_qc_09_mri_on_histology_rgb.png` | MRI overlay on colour histology (when RGB is available). |
+
+With `--cleanslide`, `register` also writes `_cleanslide_outputs.png`. The BIDS command
+keeps the original cleaning panels in `<output_dir>/cleanslide/qc/` and includes stage 00
+in the section folder. Stages 08 and 09 and the standalone MRI-on-histology panel require
+usable support for mapping back to full resolution.
+
+Stages 08 and 09 share a checkerboard tile size. By default, each tile spans about
+one sixth of the shorter full-resolution histology side, rounded to the nearest
+64 pixels. For sides shorter than 384 pixels, the size rounds down to a whole
+pixel, with a minimum of one pixel. Set `--mri-on-histo-tile-size N` on either
+command or `mri_on_histo_tile_size=N` in Python to use exactly N pixels (a positive integer).
+
+Existing commands can still pass `--save-roi-qc`. In Python, setting `save_roi_qc=False`
+skips stages 02–04.
 
 ### Coordinate mapping
 

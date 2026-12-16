@@ -99,7 +99,7 @@ def clean_file(raw, pixel_size_um, out_dir, prefix, *, background_threshold=None
     """Clean one raw brightfield slide and write the files histo2mri registers.
 
     Writes <out_dir>/<prefix> followed by each of CLEAN_SUFFIXES, plus the QC panels
-    <prefix>_cleanslide_outputs.png and <prefix>_cleanslide_qc.png.
+    <prefix>_cleanslide_outputs.png and <prefix>_qc_00_cleanslide_stages.png.
 
     Args:
         raw: Raw RGB slide (.tif, .tiff or .png).
@@ -153,7 +153,7 @@ def clean_file(raw, pixel_size_um, out_dir, prefix, *, background_threshold=None
         }, handle, indent=2, default=str)
 
     paths["qc_outputs"] = cs_qc.output_panel(result, prefix, os.path.join(out_dir, f"{prefix}_cleanslide_outputs.png"))
-    paths["qc_stages"] = cs_qc.stage_panel(result, prefix, os.path.join(out_dir, f"{prefix}_cleanslide_qc.png"))
+    paths["qc_stages"] = cs_qc.stage_panel(result, prefix, os.path.join(out_dir, f"{prefix}_qc_00_cleanslide_stages.png"))
     paths["crop"] = _crop(result.info)
     return paths
 
