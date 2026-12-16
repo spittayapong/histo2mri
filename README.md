@@ -84,8 +84,8 @@ To process a specific subject and sample, run:
 
 ```bash
 histo2mri bids /path/to/bids /path/to/output participant \
-    --participant-label NBP5816 \
-    --sample-label A2109
+    --participant-label NBEX919 \
+    --sample-label P2306
 ```
 
 See [BIDS dataset structure](#bids-dataset-structure) for the required directory structure and
@@ -133,6 +133,9 @@ or the `preprocess-mri` subcommand, which require the optional dependency:
 
 ```bash
 pip install "histo2mri[mri]"
+
+# Or install both optional preprocessing extras together:
+pip install "histo2mri[cleanslide,mri]"
 ```
 
 The preparation always uses the same steps:
