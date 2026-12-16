@@ -62,8 +62,8 @@ authors:
     affiliation: >-
       Department of Medical Engineering, Carinthia University of Applied Sciences,
       Klagenfurt, Austria
-version: 0.1.1
-date-released: "2026-12-11"
+version: 0.2.0
+date-released: "2026-12-16"
 license: MIT
 repository-code: "https://github.com/spittayapong/histo2mri"
 keywords:
