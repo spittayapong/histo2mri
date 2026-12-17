@@ -11,9 +11,10 @@ al., *Nature*, 2025), covering different cutting orientations and brain regions.
 has been evaluated using T1-weighted MRI and histological sections stained with H&E, DAB-TBB,
 and LFB.
 
-## Example registration results
+histo2mri is also available as a Neurodesk container and as a Neurodesk webapp (see
+[Installation](#installation)).
 
-Representative registration results using the publicly available NextBrain dataset.
+## Example registration results
 
 ![Examples of histology-to-MRI registration using histo2mri on NextBrain data](docs/images/example_registration.png)
 
@@ -23,23 +24,44 @@ registration checkerboard, and the estimated surface within the 3D MRI volume.*
 
 ## Installation
 
+### Use histo2mri without installing
+
+histo2mri is also available through [Neurodesk](https://neurodesk.org):
+
+- **Neurodesk container:** the `histo2mri` container includes both `histo2mri` and
+  `cleanslide`, so you can run them without installing Python packages yourself.
+- **Neurodesk webapp:** register a section in your browser at
+  [microscopyapps.sciget.org/histo2mri](https://microscopyapps.sciget.org/histo2mri/).
+  Nothing needs to be installed.
+
+The Neurodesk versions are updated by the Neurodesk team, so their release may be newer or
+older than the version in this repository. Check the version shown there if you need a
+specific feature.
+
+The rest of this section explains how to install histo2mri yourself.
+
 ### Requirements
 
-- Python: 3.11 or newer
-- PyTorch: 2.2 or newer. A plain `pip install` gives the CPU build; for GPU support, install the
-  CUDA build of torch that matches your driver before installing histo2mri.
-- CUDA: optional. The pipeline also runs on the CPU, more slowly.
+Use Python 3.11 or newer. An NVIDIA GPU is optional. Registration also runs on a CPU, more slowly.
 
 ### Install histo2mri
 
-Clone the repository and install the package using pip. We recommend using a dedicated Python
-environment to avoid dependency conflicts.
+Clone the repository and install the base package for prepared images and masks.
+We recommend using a dedicated Python environment to avoid dependency conflicts.
 
 ```bash
 git clone https://github.com/spittayapong/histo2mri.git
 cd histo2mri
 pip install .
 ```
+
+For raw slides and raw MRI scans, install both preprocessing tools from the same directory.
+
+```bash
+pip install ".[cleanslide,mri]"
+```
+
+For slides alone, use `pip install ".[cleanslide]"`. For MRI alone, use `pip install ".[mri]"`.
 
 To verify that the installation was successful, run:
 
@@ -51,7 +73,12 @@ histo2mri --help
 
 ### Register a single section
 
-To register a histological section to a 3D MRI volume, run:
+**Prepared inputs** require a cleaned slide, a tissue mask, a brain-extracted T1-weighted
+MRI and a brain mask.
+
+> **Before running either example**, replace the filenames and check the [section metadata](#section-metadata).
+> Use your slide's actual pixel size, orientation, rotation and flip. Copying the example
+> values can give the wrong scale or place the tissue on the wrong side of the brain.
 
 ```bash
 histo2mri register \
@@ -66,11 +93,24 @@ histo2mri register \
     -o out/section
 ```
 
-Adjust the pixel size (in µm), orientation, rotation and flip according to your histological
-section. The registration outputs, including transformation data and quality-control figures,
-are saved with the prefix `out/section`.
+**Raw inputs** require both preprocessing tools. Supply the original slide and T1-weighted
+head scan. The two flags generate both masks automatically.
 
-See [Input data](#input-data) for image preparation and coordinate conventions.
+```bash
+histo2mri register \
+    --histo raw_slide.tif \
+    --cleanslide \
+    --mri raw_T1w.nii.gz \
+    --preprocess-mri \
+    --orientation coronal \
+    --histo-pixel-size 5 \
+    --rotation 90 \
+    --flip y \
+    -o out/raw_section
+```
+
+The `-o` value sets the output prefix. For example, `-o out/section` writes
+`out/section_transform_grid.npz` and the matching images and log.
 
 ### Register a BIDS dataset
 
@@ -91,13 +131,8 @@ histo2mri bids /path/to/bids /path/to/output participant \
 See [BIDS dataset structure](#bids-dataset-structure) for the required directory structure and
 metadata.
 
-For all available command-line options, run:
-
-```bash
-histo2mri register --help
-histo2mri bids --help
-histo2mri preprocess-mri --help
-```
+For raw inputs, add `--cleanslide`, `--preprocess-mri` or both to either command.
+For all options, add `--help` after `register`, `bids` or `preprocess-mri`.
 
 ## Input data
 
@@ -105,91 +140,87 @@ histo2mri supports registration from individual image files or a BIDS dataset.
 
 ### Required images
 
-| Input | Format | Description |
+| Image | Prepared inputs | Raw inputs |
 |---|---|---|
-| MRI | NIfTI | 3D MRI volume |
-| Brain mask | NIfTI | Binary brain mask in MRI space |
-| Histology | TIFF | Cleaned, inverted grayscale section with background intensity of zero |
-| Tissue mask | TIFF | Binary mask of the histological tissue |
-| RGB histology (optional) | TIFF | Colour section for registration visualisation |
+| Histology | Inverted grayscale TIFF with zero background and a binary tissue mask (TIFF) | Raw TIFF with `--cleanslide` to generate the tissue mask |
+| T1-weighted MRI | Brain-extracted 3D NIfTI and a matching binary brain mask (NIfTI) | Raw T1-weighted NIfTI with `--preprocess-mri` to generate the brain mask |
+
+You can combine a prepared slide with a raw MRI or vice versa. A colour TIFF is optional
+for quality control (QC) overlays.
 
 ### Histology preprocessing
 
-The histological section should be cleaned to remove background and mounting artefacts. This
-can be performed using [cleanslide](https://github.com/spittayapong/cleanslide) or an
-alternative preprocessing method that produces the required images. Raw histology can also be
-processed directly using the optional `--cleanslide` flag, which requires the optional
-dependency:
-
-```bash
-pip install "histo2mri[cleanslide]"
-```
+With `--cleanslide`, [cleanslide](https://github.com/spittayapong/cleanslide) removes background
+and mounting artefacts from the raw TIFF, crops it to the tissue and creates the tissue mask.
 
 ### MRI preprocessing
 
-The MRI should be a brain-extracted T1w volume with a matching brain mask. A raw T1w head scan
-can be prepared directly with the optional `--preprocess-mri` flag (for `register` and `bids`)
-or the `preprocess-mri` subcommand, which require the optional dependency:
+MRI preprocessing corrects uneven brightness, creates a brain mask, crops around the brain,
+and adjusts the scan to use equal spacing in all three directions when needed.
+
+Use this command to prepare a scan before registration.
 
 ```bash
-pip install "histo2mri[mri]"
-
-# Or install both optional preprocessing extras together:
-pip install "histo2mri[cleanslide,mri]"
+histo2mri preprocess-mri --mri sub-01_T1w.nii.gz -o mri/sub-01
 ```
 
-The preparation always uses the same steps:
+This writes the prepared T1w (`mri/sub-01_T1w.nii.gz`), the brain mask
+(`mri/sub-01_desc-brain_mask.nii.gz`), a JSON file with the preparation details, and the QC
+image `mri/sub-01_qc_00_mri_preproc.png`. Check the mask in the QC image before registering: a
+mask that cuts off brain or keeps non-brain tissue gives a poor registration.
+
+You can also add `--preprocess-mri` to `register` or `bids`. With `register`, supply the raw
+scan as `--mri` and omit `--mri-mask`. With `bids`, each participant's scan is prepared once
+in `<output_dir>/mri_preproc/`. The input dataset stays unchanged.
+
+<details>
+<summary>MRI preprocessing steps and offline setup</summary>
 
 1. N4 bias-field correction (SimpleITK, Otsu foreground mask).
 2. [SynthSeg 2.0](https://github.com/BBillot/SynthSeg) segmentation in its default mode (flip
-   averaging and topology postprocessing), run with ONNX Runtime on the CPU. It uses the
-   `synthseg-2.0.onnx` model of the Neurodesk SynthSeg tool and gives the same labels.
-3. Brain mask: all labels except background, CSF, choroid plexus, the lateral, inferior
-   lateral and third ventricles (labels 0, 4, 5, 14, 24, 31, 43, 44, 63; the fourth ventricle
-   is kept), followed by a 3D binary closing with a 6-connected structuring element.
+   averaging and topology postprocessing).
+3. Brain mask: all labels except background, CSF, choroid plexus, and the lateral, inferior
+   lateral and third ventricles (labels 0, 4, 5, 14, 24, 31, 43, 44, 63), followed by a 3D
+   binary closing.
 4. Masking of the corrected T1w (background = 0), and a crop to the mask plus a 5 mm margin
    (`--crop-margin-mm`).
 5. If the voxels are anisotropic (largest / smallest spacing > 1.05), resampling to isotropic
    voxels of the smallest spacing (T1w linear, mask nearest neighbour). Isotropic volumes keep
    their native voxels.
 
-To prepare a T1w once and check it before registering:
+The SynthSeg model (~53 MB) downloads automatically on first use.
+To use a local model, pass `--synthseg-model PATH` or set `HISTO2MRI_SYNTHSEG_MODEL`
+to the model path. Set `HISTO2MRI_OFFLINE=1` to prevent downloads.
 
-```bash
-histo2mri preprocess-mri --mri sub-01_T1w.nii.gz -o mri/sub-01
-```
-
-This writes `mri/sub-01_T1w.nii.gz`, `mri/sub-01_desc-brain_mask.nii.gz`, a JSON sidecar
-(parameters, measurements and the model's SHA-256) and the QC figure
-`mri/sub-01_qc_00_mri_preproc.png` (the prepared T1w in three planes with the mask outline).
-Check the mask in that figure: a mask that cuts off brain or keeps non-brain tissue does not
-fail, it gives a poor registration.
-
-`register --preprocess-mri` takes the raw T1w as `--mri`, needs no `--mri-mask`, and writes the
-same four files next to its outputs. `bids --preprocess-mri` prepares each selected subject's
-`<sub>/anat/<sub>_T1w.nii.gz` once, into `<output_dir>/mri_preproc/` (with its QC figures in
-`<output_dir>/mri_preproc/qc/`), and does not modify the input dataset; it can be combined with
-`--cleanslide`.
-
-The model (53 MB) is taken from `--synthseg-model PATH`, else from the environment variable
-`HISTO2MRI_SYNTHSEG_MODEL`, else from the cache shared with the Neurodesk SynthSeg tool
-(`$XDG_CACHE_HOME/neurodesk/synthseg/94412cd4ece229ce/synthseg-2.0.onnx`, by default under
-`~/.cache`), where it is downloaded on first use. Every copy is checked against its SHA-256.
-Set `HISTO2MRI_OFFLINE=1` to forbid the download.
+</details>
 
 ### Section metadata
 
-The following information is needed to initialise the registration:
+Compare the slide with the MRI in the radiological view of FSLeyes or MRIcron.
+Check the viewer's left and right labels. Measure the rotation and flip as displayed,
+then **rotate first and flip second** when checking how the slide should line up.
 
-| Parameter | Description |
-|---|---|
-| Pixel size | Histology pixel size in µm |
-| Orientation | Axial, coronal or sagittal |
-| Rotation | In-plane rotation in degrees, positive counter-clockwise |
-| Flip | Horizontal (`x`) or vertical (`y`) mirroring |
+| Single-section option | BIDS field | What to enter |
+|---|---|---|
+| `--histo-pixel-size` | `PixelSize` | Pixel size in µm. On the command line, give one value for square pixels or two values in X, Y order. |
+| `--orientation` | `SectionOrientation` | Cutting plane (`axial`, `coronal` or `sagittal`) |
+| `--rotation` | `SectionRotation` | In-plane angle in degrees, positive counter-clockwise |
+| `--flip` | `SectionFlip` | `x` for left-right mirroring, `y` for top-bottom or `""` for none. `xy` turns the slide 180° without mirroring it. |
 
-Rotation is applied before flipping. Correct section orientation and mirroring are important
-for successful registration.
+> **A wrong flip can silently register tissue to the wrong side of the brain.**
+> The result may look plausible. Verify the side against your section records.
+
+<details>
+<summary>Viewer axes and coordinates on the original slide</summary>
+
+Screen right and down correspond to left and inferior for coronal views, anterior and
+inferior for sagittal views, and left and posterior for axial views.
+
+For a cropped TIFF, include `crop_origin_xy` and `source_shape_hw` under `Measurements`
+in the cleaned image's JSON file to map points back to the original slide. Without these
+fields, coordinates refer to the supplied TIFF.
+
+</details>
 
 ### BIDS dataset structure
 
@@ -200,7 +231,7 @@ mask taken from two derivative pipelines. With `<sub>` = `sub-<subject>` and `<b
 ```
 <bids_root>/
   <sub>/anat/<sub>_T1w.nii.gz                             MRI
-  <sub>/micr/<base>_BF.json                               section metadata (see below)
+  <sub>/micr/<base>_BF.json                               section metadata (see above)
   derivatives/brainmask/<sub>/anat/<sub>_desc-brain_mask.nii.gz
   derivatives/cleanslide/<sub>/micr/<base>_desc-clean_BF.tif    histology, greyscale
                                    <base>_desc-clean_BF.json   its pixel size
@@ -208,30 +239,12 @@ mask taken from two derivative pipelines. With `<sub>` = `sub-<subject>` and `<b
                                    <base>_desc-cleanrgb_BF.tif optional, QC overlays only
 ```
 
-The histology pixel size comes from `PixelSize` and `PixelSizeUnits` in the cleanslide sidecar,
-not from the command line. The MRI and the brain mask carry their own geometry in their
-headers. With `--preprocess-mri`, `derivatives/brainmask` is not needed: the raw
-`<sub>_T1w.nii.gz` is prepared and the brain mask made (see [MRI preprocessing](#mri-preprocessing)). The histology derivative is produced by
-[cleanslide](https://github.com/spittayapong/cleanslide), which removes the slide background
-and the mounting artifacts, crops to the tissue and segments it.
+- With `--preprocess-mri`, you can omit `derivatives/brainmask`.
+- With `--cleanslide`, you can omit `derivatives/cleanslide`. Supply the raw TIFF and JSON.
+- For prepared slides, include `PixelSize` and `PixelSizeUnits` in `<base>_desc-clean_BF.json`.
+  Keep the three `Section` fields in `<base>_BF.json` even when using prepared slides.
 
-cleanslide itself is not required: this package only reads those files and does not import it.
-Histology that is already clean and has a tissue mask can be used directly, by writing the
-greyscale section, its mask and a sidecar carrying `PixelSize` and `PixelSizeUnits` into the
-paths above; the RGB image stays optional. `crop_origin_xy` and `source_shape_hw` under
-`Measurements` in the sidecar are optional too: when they are absent the result can still be
-mapped back to the TIFF given, just not to a larger slide it was cropped from.
-
-#### Section metadata in the BIDS sidecar
-
-Three fields in the raw `micr` sidecar place the section in the MRI frame. They cannot be
-recovered from the images and must be filled in:
-
-| field | values | meaning |
-|---|---|---|
-| `SectionOrientation` | `axial`, `coronal`, `sagittal` | the cutting plane |
-| `SectionRotation` | degrees, positive counter-clockwise | in-plane angle between slide and MRI |
-| `SectionFlip` | any of `x`, `y`, `z`, or `""` | mirror needed to match the MRI |
+Replace the example values in `<base>_BF.json` with your own measurements.
 
 ```json
 {
@@ -242,25 +255,6 @@ recovered from the images and must be filled in:
   "SectionFlip": "x"
 }
 ```
-
-They are applied in that order — **rotate, then flip**. `SectionRotation` follows the
-`cv2.getRotationMatrix2D` convention, so a positive angle turns the image counter-clockwise.
-In `SectionFlip`, `x` mirrors left-to-right (`np.fliplr`) and `y` top-to-bottom (`np.flipud`);
-`z` is a no-op for a single section. Note that `"xy"` is a 180° rotation and so does **not**
-mirror, while `"x"` or `"y"` alone does.
-
-Two things are worth knowing when filling these in:
-
-- The values are measured against the MRI **as a viewer shows it**: the loader reorients the
-  volume to LPS, permutes it for the cutting plane, and then turns the two in-plane axes so
-  that +x is screen-right and +y is screen-down in the radiological display FSLeyes and
-  MRIcron use by default. For a coronal section that is `+x` Left, `+y` Inferior; sagittal is
-  `+x` Anterior, `+y` Inferior; axial is `+x` Left, `+y` Posterior. Because the volume is
-  canonicalised first, the same letters mean the same mounting whatever orientation the file
-  happens to be stored in — but check once that your viewer is not mirroring left and right.
-- Getting the flip wrong is not self-correcting. The patch matcher is not rotation invariant,
-  and the global plane fit forces its in-plane part back to a proper rotation, so a mirrored
-  section cannot be recovered later: it will register plausibly onto the wrong side.
 
 ## Outputs and coordinate mapping
 
@@ -273,7 +267,7 @@ registration, outputs are organised by subject and section under `<output_dir>/<
 | Output suffix | Description |
 |---|---|
 | `_transform_grid.npz` | Transformation data for bidirectional coordinate mapping. |
-| `_histo_in_mri_space.png` | Histology on the refined sheet, with row 0 at the top as in stage 06. |
+| `_histo_in_mri_space.png` | Histology displayed on the fitted surface in MRI space. |
 | `_mri_on_histo.png` | MRI resampled at the original histology pixel resolution. |
 | `_process.log` | Registration processing log. |
 
@@ -281,6 +275,21 @@ registration, outputs are organised by subject and section under `<output_dir>/<
 
 Both commands save the numbered figures by default. Each filename starts with the section
 prefix. The two single-panel PNGs above are saved separately.
+
+- **Masks** — If you used preprocessing, check `_qc_00_*` for missing tissue or background included in the masks.
+- **Alignment** — In `_qc_06_refined_sheet.png`, check whether anatomical boundaries line up across checkerboard tiles.
+- **Location** — In `_qc_07_sheet_in_mri_volume.png`, verify the side, position and tilt of the section in the brain.
+- **Fine detail** — Compare the MRI with the full-resolution slide in `_qc_08_mri_on_histology.png`
+  and the colour overlay in `_qc_09_mri_on_histology_rgb.png` when available.
+
+With `--cleanslide`, `register` also writes `_cleanslide_outputs.png`. The BIDS command
+keeps the original cleaning panels in `<output_dir>/cleanslide/qc/` and includes stage 00
+in the section folder. Stages 08 and 09 and the standalone MRI-on-histology panel require
+usable support for mapping back to full resolution. To set the checkerboard
+tile width for stages 08 and 09 to N pixels, use `--mri-on-histo-tile-size N`.
+
+<details>
+<summary>All quality-control figures</summary>
 
 | Output suffix | What to inspect |
 |---|---|
@@ -296,37 +305,20 @@ prefix. The two single-panel PNGs above are saved separately.
 | `_qc_08_mri_on_histology.png` | MRI on full-resolution histology and checkerboards. |
 | `_qc_09_mri_on_histology_rgb.png` | MRI overlay on colour histology (when RGB is available). |
 
-With `--cleanslide`, `register` also writes `_cleanslide_outputs.png`. The BIDS command
-keeps the original cleaning panels in `<output_dir>/cleanslide/qc/` and includes stage 00
-in the section folder. Stages 08 and 09 and the standalone MRI-on-histology panel require
-usable support for mapping back to full resolution.
-
-Stages 08 and 09 share a checkerboard tile size. By default, each tile spans about
-one sixth of the shorter full-resolution histology side, rounded to the nearest
-64 pixels. For sides shorter than 384 pixels, the size rounds down to a whole
-pixel, with a minimum of one pixel. Set `--mri-on-histo-tile-size N` on either
-command or `mri_on_histo_tile_size=N` in Python to use exactly N pixels (a positive integer).
-
-Existing commands can still pass `--save-roi-qc`. In Python, setting `save_roi_qc=False`
-skips stages 02–04.
+</details>
 
 ### Coordinate mapping
 
-The `_transform_grid.npz` file stores the estimated surface and the transformations required
-for:
-
-- Mapping histology pixel coordinates to MRI voxel and physical coordinates.
-- Mapping MRI coordinates on the estimated surface back to histology pixel coordinates.
-- Resampling MRI data onto the full-resolution histology grid.
-- Resampling histology onto the estimated surface in MRI space.
-
-Full-resolution mapping grids are reconstructed from the saved transformation data when needed.
+Use `_transform_grid.npz` to map slide pixels to MRI voxels or physical coordinates and
+points on the fitted MRI surface back to slide pixels. You can also resample the MRI
+onto the full-resolution slide or the histology onto the fitted surface.
 
 <details>
 <summary>Transformation file specification</summary>
 
-`<base>_transform_grid.npz` (`version` 5) holds everything needed to map in both directions,
-but no full-resolution rasters: those are regenerated from these fields when wanted.
+`<base>_transform_grid.npz` The transform file contains the data needed to rebuild the pixel-by-pixel mapping between histology and MRI.
+If the cleaned slide’s JSON sidecar records the crop location and original image size, you can also map points
+back to the original slide before cleaning.
 
 **The sheet**, on the common canvas of shape `(Hc, Wc)`:
 
@@ -364,8 +356,7 @@ See the [notebooks](notebook/) for further examples.
   provided. Incorrect initial orientation, particularly mirroring, may lead to incorrect
   registration.
 - **Section tilt:** The fine-matching search range is limited to ±24 mm around the initial slice
-  estimate. Strongly tilted or very large sections may require adjustment of this parameter
-  (`FINE_MATCH_Z_HALF_MM` in `histo2mri/pipeline.py`).
+  estimate. Strongly tilted or very large sections may extend beyond this range.
 - **Input quality:** Registration accuracy depends on histology preprocessing, tissue
   segmentation and the quality of the input MRI.
 
@@ -379,12 +370,8 @@ offers through its "Cite this repository" button:
 
 > Pittayapong, S., Bachratá, B., Erber, I., Endmayr, V., Menard, C., Bogner, W.,
 > Höftberger, R., Hametner, S., & Grabner, G. *Single-Section Histology-MRI Brain
-> Registration: An Automated 2D-to-3D Approach Without Auxiliary Data* (version 0.1.0a1)
+> Registration: An Automated 2D-to-3D Approach Without Auxiliary Data* (version 0.2.0)
 > [Computer software]. https://github.com/spittayapong/histo2mri
-
-Until a stable release, the tags here are pre-releases: quote the one you used, or the
-commit hash from `git rev-parse --short HEAD`, alongside the version. The paper reference
-will be added here.
 
 ## License
 
