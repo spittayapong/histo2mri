@@ -1,0 +1,366 @@
+# Webapp parity watch
+#
+# The Neurodesk webapp runs a browser port of this pipeline, held to stage-by-stage parity with
+# the published histo2mri 0.2.0 container. Its reference is the container's CPU run on two
+# public NextBrain sections (fixtures in spittayapong/histo2mri-example-data, parity/v0.2.0,
+# pinned commit). This workflow re-runs a newer histo2mri on the same inputs and checks that
+# the Stage 1-5 outputs still match those fixtures within the accepted tolerances, so the
+# webapp's container pin can be moved safely (pass) or the drift is caught first (fail).
+#
+#   release (published)  -> always run the check on the released tag
+#   schedule (weekly)    -> run only if the latest release differs from the webapp's pin
+#   workflow_dispatch    -> always run; optional ref, sections and issue reporting
+#
+# Automatic runs open or update one issue labelled `webapp-parity` when the check drifts or
+# fails, or when the tested release differs from the version the webapp pins (then the issue
+# says whether the pin can be moved). Manual runs do so only with `open_issue: true`.
+#
+# How the check runs: inside the pinned 0.2.0 container (the fixtures' exact torch, numpy and
+# SimpleITK builds), with the tested ref's source first on PYTHONPATH. A failure therefore
+# points at a code change, not a dependency change. A release that needs new dependencies
+# cannot import there; set the repository variable PARITY_IMAGE to its own container then.
+#
+# RAM (measured 2026-12-17, 4 CPU threads, the configuration used here): peak RSS 17.9 GiB
+# on NBEX919_P2306 and 21.1 GiB on NBP5716_P3109 (each section runs in its own process).
+# On NBEX919 the peak is set by matching (search_patch_config: dense 64 px / stride 4 MRI
+# patch bank over the whole slab). The full-resolution MRI-on-histology QC figure peaks at
+# 17.5 GiB, so skipping it does not lower the peak (it only saves about 70 s); the refinement
+# stays below 8 GiB. 1 or 2 threads, or MALLOC_ARENA_MAX=2, did not lower it (17.9-18.1 GiB).
+# The transform written with and without that QC figure is bitwise identical to the fixture.
+# Standard ubuntu-24.04 runners have 16 GB of RAM, so the job adds a swap file on the runner
+# disk (PARITY_SWAP_GB, default 24) before the run. A larger runner label can be set with the
+# repository variable PARITY_RUNNER (e.g. a 32 GB or 64 GB runner); swap is then optional.
+# Wall time on the reference machine: ~4.5 min per section on 4 threads without swapping;
+# expect longer on a hosted runner, especially while matching swaps.
+
+name: Webapp parity watch
+
+on:
+  release:
+    types: [published]
+  schedule:
+    - cron: '15 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'histo2mri ref to test (tag, branch or SHA). Empty: latest release, or HEAD if there is none.'
+        type: string
+        default: ''
+      sections:
+        description: 'Comma-separated fixture sections'
+        type: string
+        default: 'NBEX919_P2306,NBP5716_P3109'
+      open_issue:
+        description: 'Open or update the webapp-parity issue with the result'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webapp-parity-watch
+  cancel-in-progress: false
+
+env:
+  # Fixture baseline: the histo2mri version, container and dataset commit the webapp's
+  # parity fixtures were made with. The dataset commit and every file SHA-256 are also
+  # pinned inside .github/scripts/check_webapp_parity.py.
+  BASELINE_VERSION: '0.2.0'
+  DATASET_REVISION: '1cb757f3450b0f67667dee192b151d499611c78a'
+  PARITY_IMAGE: ${{ vars.PARITY_IMAGE || 'vnmd/histo2mri_0.2.0@sha256:fd1e60506ad8beae62be58f5087a6c2419b9a1d952b18280769be4f3db8e7d6a' }}
+  WEBAPPS_REPO: ${{ vars.WEBAPPS_REPO || 'neurodesk/webapps' }}
+
+jobs:
+  check-version:
+    name: Compare release with the webapp pin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      ref: ${{ steps.target.outputs.ref }}
+      version: ${{ steps.target.outputs.version }}
+      webapp_pin: ${{ steps.pin.outputs.version }}
+      pin_source: ${{ steps.pin.outputs.source }}
+      run: ${{ steps.decide.outputs.run }}
+      report_issue: ${{ steps.decide.outputs.report_issue }}
+      sections: ${{ steps.decide.outputs.sections }}
+    steps:
+      - name: Resolve the histo2mri ref and version to test
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "release" ]; then
+            ref="$RELEASE_TAG"
+          elif [ -n "${INPUT_REF:-}" ]; then
+            ref="$INPUT_REF"
+          else
+            ref="$(gh api "repos/$REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
+            if [ -z "$ref" ]; then
+              echo "::notice::No published release; testing HEAD ($HEAD_SHA)"
+              ref="$HEAD_SHA"
+            fi
+          fi
+          version="$(gh api "repos/$REPO/contents/pyproject.toml?ref=$ref" --jq .content \
+                     | base64 -d | sed -n 's/^version *= *"\([^"]*\)".*/\1/p' | head -n1 || true)"
+          if [ -z "$version" ]; then
+            version="${ref#v}"
+            echo "::warning::Could not read pyproject.toml at $ref; using '$version'"
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Testing histo2mri $version ($ref)"
+
+      - name: Read the histo2mri version the webapp pins
+        id: pin
+        run: |
+          set -euo pipefail
+          url="https://raw.githubusercontent.com/$WEBAPPS_REPO/HEAD/registry/neurocontainers.json"
+          pin=""
+          if json="$(curl -fsSL --retry 3 "$url")"; then
+            pin="$(printf '%s' "$json" | jq -r '.containers.histo2mri.version // empty')"
+          fi
+          if [ -n "$pin" ]; then
+            echo "source=$WEBAPPS_REPO registry/neurocontainers.json" >> "$GITHUB_OUTPUT"
+          else
+            # The registry has no histo2mri container yet: the webapp is validated against
+            # the fixture baseline.
+            pin="$BASELINE_VERSION"
+            echo "source=fixture baseline (no containers.histo2mri in $WEBAPPS_REPO)" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$pin" >> "$GITHUB_OUTPUT"
+          echo "Webapp pin: $pin"
+
+      - name: Decide whether to run
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          VERSION: ${{ steps.target.outputs.version }}
+          PIN: ${{ steps.pin.outputs.version }}
+          INPUT_SECTIONS: ${{ inputs.sections }}
+          INPUT_OPEN_ISSUE: ${{ inputs.open_issue }}
+        run: |
+          set -euo pipefail
+          run=true
+          if [ "$EVENT" = "schedule" ]; then
+            newest="$(printf '%s\n%s\n' "$VERSION" "$PIN" | sort -V | tail -n1)"
+            if [ "$VERSION" = "$PIN" ] || [ "$newest" != "$VERSION" ]; then
+              run=false
+              echo "::notice::Latest release $VERSION is not newer than the webapp pin $PIN; nothing to check"
+            fi
+          fi
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            report_issue="${INPUT_OPEN_ISSUE:-false}"
+          else
+            report_issue=auto
+          fi
+          sections="${INPUT_SECTIONS:-NBEX919_P2306,NBP5716_P3109}"
+          if ! [[ "$sections" =~ ^[A-Za-z0-9_]+(,[A-Za-z0-9_]+)*$ ]]; then
+            echo "::error::Invalid sections list: $sections"; exit 1
+          fi
+          {
+            echo "run=$run"
+            echo "report_issue=$report_issue"
+            echo "sections=$sections"
+          } >> "$GITHUB_OUTPUT"
+
+  parity-check:
+    name: Parity check against the webapp fixtures
+    needs: check-version
+    if: needs.check-version.outputs.run == 'true'
+    runs-on: ${{ vars.PARITY_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      issues: write
+    env:
+      TEST_REF: ${{ needs.check-version.outputs.ref }}
+      TEST_VERSION: ${{ needs.check-version.outputs.version }}
+      WEBAPP_PIN: ${{ needs.check-version.outputs.webapp_pin }}
+      PIN_SOURCE: ${{ needs.check-version.outputs.pin_source }}
+      SECTIONS: ${{ needs.check-version.outputs.sections }}
+      REPORT_ISSUE: ${{ needs.check-version.outputs.report_issue }}
+      PARITY_THREADS: ${{ vars.PARITY_THREADS || '4' }}
+      PARITY_SWAP_GB: ${{ vars.PARITY_SWAP_GB || '24' }}
+    steps:
+      - name: Check out the checker (this workflow's commit)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tools
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Check out the histo2mri ref under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check-version.outputs.ref }}
+          path: target
+          persist-credentials: false
+
+      - name: Free disk space and add swap
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          # Peak RSS of the run is about 18 GiB (see the header); hosted runners have 16 GB.
+          if [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          fi
+          free -g; df -h / /mnt 2>/dev/null || true
+          mem_gb=$(awk '/MemTotal/ {printf "%d", $2/1048576}' /proc/meminfo)
+          want=$PARITY_SWAP_GB
+          if [ "$mem_gb" -ge 40 ]; then want=0; fi
+          if [ "$want" -gt 0 ]; then
+            sudo swapoff -a || true
+            sudo rm -f /mnt/swapfile /swapfile || true
+            # Put the swap file on whichever of / and /mnt has more free space.
+            dir=/
+            if [ -d /mnt ]; then
+              a_root=$(df -BG --output=avail / | tail -n1 | tr -dc '0-9')
+              a_mnt=$(df -BG --output=avail /mnt | tail -n1 | tr -dc '0-9')
+              [ "$a_mnt" -gt "$a_root" ] && dir=/mnt
+            fi
+            free_gb=$(df -BG --output=avail "$dir" | tail -n1 | tr -dc '0-9')
+            size=$(( want < free_gb - 6 ? want : free_gb - 6 ))
+            if [ "$size" -ge 4 ]; then
+              sudo fallocate -l "${size}G" "$dir/parity.swap"
+              sudo chmod 600 "$dir/parity.swap"
+              sudo mkswap "$dir/parity.swap" >/dev/null
+              sudo swapon "$dir/parity.swap"
+            else
+              echo "::warning::Only ${free_gb} GB free on $dir; no swap added"
+            fi
+          fi
+          free -g
+
+      - name: Pull the parity container
+        run: |
+          set -euo pipefail
+          for _ in 1 2 3; do docker pull -q "$PARITY_IMAGE" && break; sleep 20; done
+          docker image inspect "$PARITY_IMAGE" --format '{{.Id}}'
+
+      - name: Restore the fixture cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: parity-data
+          key: webapp-parity-data-${{ env.DATASET_REVISION }}
+
+      - name: Download and verify the pinned fixtures
+        run: |
+          python3 tools/.github/scripts/check_webapp_parity.py fetch \
+            --data-dir parity-data --sections "$SECTIONS"
+
+      - name: Run the parity check
+        id: check
+        run: |
+          set +e
+          mkdir -p parity-work parity-report
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -v "$PWD/target:/src:ro" -v "$PWD/tools/.github/scripts:/scripts:ro" \
+            -v "$PWD/parity-data:/fixtures:ro" -v "$PWD/parity-work:/work" -v "$PWD/parity-report:/report" \
+            -e HOME=/work/.home -e MPLCONFIGDIR=/work/.mpl -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=/src \
+            -w /work --entrypoint /opt/histo2mri/venv/bin/python "$PARITY_IMAGE" \
+            /scripts/check_webapp_parity.py check --data-dir /fixtures --work-dir /work --offline \
+              --sections "$SECTIONS" --threads "$PARITY_THREADS" \
+              --tested-label "$TEST_REF" --webapp-pin "$WEBAPP_PIN ($PIN_SOURCE)" \
+              --report-json /report/webapp-parity.json --report-md /report/webapp-parity.md
+          rc=$?
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          case $rc in 0) v=pass ;; 1) v=drift ;; *) v=error ;; esac
+          echo "verdict=$v" >> "$GITHUB_OUTPUT"
+          if [ -f parity-report/webapp-parity.md ]; then
+            cat parity-report/webapp-parity.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Webapp parity: **ERROR** (no report; exit $rc, see the run log)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          free -g
+          exit 0
+
+      - name: Collect logs
+        if: always()
+        run: |
+          mkdir -p parity-report/logs
+          for d in parity-work/*/; do
+            [ -d "$d" ] || continue
+            s=$(basename "$d")
+            cp "$d/run.log" "parity-report/logs/$s.run.log" 2>/dev/null || true
+            find "$d/run" -name '*_process.log' -exec cp {} "parity-report/logs/$s.process.log" \; 2>/dev/null || true
+            cp "$d/candidate.json" "parity-report/logs/$s.candidate.json" 2>/dev/null || true
+          done
+
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webapp-parity-${{ needs.check-version.outputs.version }}-${{ github.run_id }}
+          path: parity-report/
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Open or update the webapp-parity issue
+        if: >-
+          always() && (
+            needs.check-version.outputs.report_issue == 'true' ||
+            (needs.check-version.outputs.report_issue == 'auto' &&
+             (steps.check.outputs.verdict != 'pass' ||
+              needs.check-version.outputs.version != needs.check-version.outputs.webapp_pin)))
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          VERDICT: ${{ steps.check.outputs.verdict || 'error' }}
+        with:
+          script: |
+            const fs = require('fs');
+            const label = 'webapp-parity';
+            const { owner, repo } = context.repo;
+            const verdict = process.env.VERDICT;
+            const version = process.env.TEST_VERSION;
+            const pin = process.env.WEBAPP_PIN;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            let report = '';
+            try { report = fs.readFileSync('parity-report/webapp-parity.md', 'utf8'); }
+            catch (e) { report = '_No report was written; see the workflow run log._\n'; }
+            const advice = {
+              pass: version === pin
+                ? `histo2mri ${version} is the version the webapp already pins; outputs still match the fixtures.`
+                : `histo2mri ${version} reproduces the ${process.env.BASELINE_VERSION} fixtures within tolerance: the webapp pin (${pin}) can be moved to ${version}.`,
+              drift: `histo2mri ${version} does **not** reproduce the fixtures the webapp was validated against. Keep the webapp pin at ${pin} until the change is understood.`,
+              error: `The parity check could not be completed for histo2mri ${version} (download, import or run failure). See the run log.`,
+            }[verdict] || 'Unknown result.';
+            const body = [
+              `**Tested:** histo2mri ${version} (\`${process.env.TEST_REF}\`)`,
+              `**Webapp pin:** ${pin} (${process.env.PIN_SOURCE})`,
+              `**Fixture baseline:** histo2mri ${process.env.BASELINE_VERSION}, dataset commit \`${process.env.DATASET_REVISION.slice(0, 12)}\``,
+              `**Verdict:** ${verdict.toUpperCase()}. ${advice}`,
+              `**Run:** ${runUrl} (reports are attached as an artifact for 30 days)`,
+              '', '---', '', report,
+            ].join('\n').slice(0, 65000);
+            const title = `Webapp parity: histo2mri ${version} ${verdict.toUpperCase()}`;
+            try {
+              await github.rest.issues.getLabel({ owner, repo, name: label });
+            } catch (e) {
+              await github.rest.issues.createLabel({ owner, repo, name: label, color: '5319e7',
+                description: 'histo2mri release vs webapp parity fixtures' });
+            }
+            const open = await github.paginate(github.rest.issues.listForRepo,
+              { owner, repo, state: 'open', labels: label, per_page: 100 });
+            const existing = open.find(i => !i.pull_request);
+            if (existing) {
+              await github.rest.issues.update({ owner, repo, issue_number: existing.number, title, body });
+              await github.rest.issues.createComment({ owner, repo, issue_number: existing.number,
+                body: `Updated by ${runUrl}: ${verdict.toUpperCase()} for histo2mri ${version}.` });
+              core.info(`Updated issue #${existing.number}`);
+            } else {
+              const created = await github.rest.issues.create({ owner, repo, title, body, labels: [label] });
+              core.info(`Opened issue #${created.data.number}`);
+            }
+
+      - name: Fail on drift or error
+        if: steps.check.outputs.verdict != 'pass'
+        run: |
+          echo "::error::Webapp parity ${{ steps.check.outputs.verdict || 'error' }} (exit ${{ steps.check.outputs.exit_code || 'n/a' }})"
+          exit 1
